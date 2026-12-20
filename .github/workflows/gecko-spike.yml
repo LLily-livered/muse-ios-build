@@ -1,0 +1,112 @@
+name: Muse Gecko Spike
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      # IPHONEOS_DEPLOYMENT_TARGET must NOT be set job-wide: it
+      # leaked into the Gecko host-tool build and caused runs
+      # #1-#3 (host_nsinstall undefined libc symbols). build-spike.sh
+      # sets it only for the Tauri app stage.
+      DIEHAO_SERVER_URL: "https://sync.ai2026.loc.cc"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_VERSION: "standard"
+    steps:
+      - name: Checkout spike
+        uses: actions/checkout@v4
+      - name: Unpack spike source
+        run: |
+          unzip -q diehao-gecko-spike-source.zip
+          mv diehao-gecko-spike spike
+          test -f spike/ci/build-spike.sh
+          ls spike
+
+      - name: Checkout Reynard (Gecko engine source)
+        uses: actions/checkout@v4
+        with:
+          repository: LLily-livered/reynard-browser
+          ref: main
+          path: spike/reynard-browser
+          fetch-depth: 0
+          submodules: false
+
+      - name: Set up Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.6'
+
+      - name: Install Gecko build dependencies
+        run: |
+          brew install python@3.12 lld cbindgen llvm ldid
+          echo "$(brew --prefix python@3.12)/libexec/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize Gecko submodules
+        working-directory: spike/reynard-browser
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --depth 1 engine/firefox
+          ./tools/development/update-gecko.sh
+          ./tools/development/apply-patches.sh
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: spike/app/package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache-dependency-path: spike/app/src-tauri/mobile-sing-box/go.sum
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Extract Helper + GeckoView framework from known-good tipa
+        run: |
+          mkdir -p spike/engine-extract
+          # Download the known-good Reynard TrollStore tipa from the
+          # upstream release; it supplies the prebuilt Helper.appex
+          # and GeckoView Swift framework binary.
+          curl -fL -o /tmp/Reynard-TrollStore.tipa https://github.com/minh-ton/reynard-browser/releases/latest/download/Reynard-TrollStore.tipa
+          ls -lh /tmp/Reynard-TrollStore.tipa
+          unzip -q /tmp/Reynard-TrollStore.tipa -d /tmp/reynard-tipa
+          cp -R "/tmp/reynard-tipa/Payload/Reynard.app/PlugIns/Reynard Helper.appex" spike/engine-extract/
+          cp -R "/tmp/reynard-tipa/Payload/Reynard.app/Frameworks" spike/engine-extract/
+          cp -R spike/engine-extract/Frameworks/GeckoView.framework spike/engine-extract/
+          test -f spike/engine-extract/Frameworks/XUL
+          ls -R spike/engine-extract | head -40
+
+      - name: Build spike
+        env:
+          CC: clang
+          CXX: clang++
+          LD: ld64.lld
+        run: bash spike/ci/build-spike.sh
+
+      - name: Upload tipa
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Muse-gecko-spike
+          path: spike/dist/Muse-gecko-spike.tipa
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike-build-log
+          path: spike/dist/build-ios.log
+          if-no-files-found: ignore
