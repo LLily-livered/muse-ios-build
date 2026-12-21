@@ -456,7 +456,19 @@ for marker in (b'gecko-main-hook', b'runtime-ready', b'bind-session',
                b'dispatcher-force-activate', b'heartbeat-main',
                b'button-back-tapped', b'mainthread-fix',
                b'child-process-sync', b'jit-watchdog',
-               b'runloop-pump', b'cookie-sync-captured'):
+               b'runloop-pump', b'cookie-sync-captured',
+               b'cookie-sync enter', b'keyboard-avoidance',
+               b'zh-locale-applied', b'download-handler',
+               b'file-upload-picker', b'cookie-sync-v2',
+               b'gecko-profile-forced', b'photo-library-picker',
+               b'back-button-leftmost', b'per-account-proxy-prefs',
+               b'permission-prompt-dialog',
+               b'new-session-load-same-tab', b'identity-claim-v2',
+               b'back-button-leftmost-v2', b'photo-library-picker always-offered',
+               b'staging helper-container', b'partition-keys',
+               b'download-handler load-request', b'identity-claim-v3',
+               b'upload-files-path-array', b'proxy-system-coexist',
+               b'back-async-capture'):
     assert marker in data, f'missing hook marker {marker}'
 assert b'ldjx7.dpdns.org' not in data
 print('spike package checks passed')
