@@ -381,3 +381,153 @@ Helper.appex 与 GeckoView.framework 二进制，Helper 进程链接它）。
 - 待真机验证：登录后回首页账号名/状态更新、两号各登各的
   不串、杀进程重启后首页状态保持（或点同步后恢复）、
   spike-diag.log 中 cookie-sync capture count>0。
+
+## 2026-12-21 五项修复（#23 后，#24）
+- 实证：#23 能进账号页聊天，但首页/联系人/额度看板账号名与状态
+  不显示，日志 cookie-sync 已触发却 db-not-found、identity-skip
+  no-allowed-host-cookies；另用户反馈输入框被键盘挡、界面英文、
+  文件下载无反应、左下角加号上传点不动。用户确认暂时就这五项。
+- 1) Cookie 路径：扫描从 AppSupport/Documents/Library（跳隐藏、
+  深度7、跳多目录）扩大到整个 home 容器含隐藏、深度12，另加
+  tmp 与同级 AppGroup 容器（Helper 共享）；仍找不到时日志记
+  home/Library/AppSupport/Documents/AppGroup 目录名与其它
+  sqlite 文件名（只记名不记值），下轮可直接定位 profile。
+  标记 cookie-sync enter/count/result。
+- 2) 输入框上浮：监听键盘 frame 变化，按重叠高度收缩
+  contentContainer 底部约束，GeckoView 随之 resize、页面
+  visualViewport 重排，输入框骑到键盘上方；键盘收起恢复。
+- 3) 中文：session language 设 zh-CN/zh/en（新建与 warm 复用
+  均在 bind 时 updateSettings），另 setLocale zh-CN 与
+  setDefaultPrefs intl.accept_languages/intl.locale.requested。
+- 4) 下载：onExternalResponse 原走协议默认 false=静默取消，
+  正是无反应根因；改接受下载，完成复制到 Documents/Downloads
+  并弹分享面板，失败弹提示。SavePdf 暂提示不支持。
+- 5) 上传：PromptDelegate 原对所有 prompt 返回 nil，加号文件
+  选择被静默吞；改 .file 弹 UIDocumentPicker（按 mimeTypes、
+  多选按 mode），选中复制到 tmp 后以 files[{uri,name,type,
+  size}] 回引擎；alert/button/text 改真实弹窗，auth 仍 nil
+  不填凭证，folderUpload 拒绝。
+- CI 包校验新增标记 cookie-sync enter/keyboard-avoidance/
+  zh-locale-applied/download-handler/file-upload-picker。
+- 待真机验证：三处账号名/状态、打字输入框上浮、界面中文、
+  下载出分享面板、加号能选文件上传；spike-diag.log 看
+  cookie-sync result count 与 db-found rel 路径。
+
+## 2026-12-21 七项修复（#24 后，#25）
+- 实证：#24 中文、输入框上浮已确认修好（不回退）；仍待修：
+  首页/联系人/额度看板账号不显示（Cookie 回写未成功）、下载
+  无反应、上传只能选文件、返回按钮位置、代理池测试不管用、
+  弹窗/权限询问无反应、每号代理与额度探测。
+- 1) Cookie：扫描根扩大到 home/tmp/AppGroup/PluginKitPlugin
+  （Helper appex 容器）且不再跳过 Caches（#24 跳 Caches 是
+  漏检嫌疑），全部候选按 mtime 逐个试读、空库不遮挡活库；
+  启动时若全容器找不到 cookies.sqlite，-profile 强制
+  Documents/gecko-profile（找到现存 profile 则不动、不强制
+  重登）。标记 cookie-sync-v2/gecko-profile-forced。额度探测
+  依赖此回写，通了 Rust 探针自动跑。
+- 2) 下载：window.open/target=_blank 原 onNewSession 默认
+  nil 直接吞掉（下载链接无反应主因），改同页 load，下载走
+  onExternalResponse→Documents/Downloads+分享面板，失败弹
+  提示；blob 下载文件名兜底、进度/完成标记。
+- 3) 上传：接受图片/视频时先弹「照片图库/文件」，图库走
+  PHPicker（多选按 mode），选中复制 tmp 后回引擎。
+- 4) 返回按钮 leading 12→2，贴最左边。
+- 5) 代理池测试：validate 失败不再整批报错（一个坏节点
+  拖死整批测试），批次引擎启动失败逐节点返回失败原因。
+- 6) 弹窗：内容/媒体权限改真实允许/拒绝弹窗（原 .prompt
+  挂起无 UI）；choice/share 弹窗接上，color/datetime 回
+  默认值，auth 仍不填凭证。
+- 7) 每号代理：spec.proxyUrl 原被 Gecko 页忽略（永远直连），
+  改 bind 时写 network.proxy.* prefs（http/socks5，含
+  sing-box loopback），关闭时清回直连。prefs 为运行时全局，
+  同一时刻只显示一个账号页，warm 后台 session 在打开期间
+  共用当前账号代理。
+- CI 包校验新增标记 cookie-sync-v2/gecko-profile-forced/
+  photo-library-picker/back-button-leftmost/
+  per-account-proxy-prefs/permission-prompt-dialog/
+  new-session-load-same-tab。
+- 待真机验证：三处账号名/状态/额度、下载出分享面板、上传
+  能选照片、返回位置、代理池测试逐节点结果、弹窗可点、
+  绑代理账号出口；spike-diag.log 看 cookie-sync result
+  count、db-found rels、gecko-profile-*、per-account-proxy
+  applied。若日志 gecko-profile-forced，两个账号需各重登
+  一次后回首页看显示。
+
+## 2026-12-21 五项修复（#25 后，#26）
+- 实证：#25 中文/输入框/代理池测试已确认修好、两号隔离与
+  重启保持登录已过；cookie-sync count=18 totalRows=35
+  partitions=0，Cookie 已抓到但身份未认领、首页仍待登录；
+  返回键未左移；照片/文件能预览但选不上；下载无反应；
+  代理池闲置疑似断开。
+- 1) 身份认领：partitions=0 是计数口径问题（行已按账号
+  hex 命中，但 originAttributes 键名不是
+  geckoViewSessionContextId），改统计全部键并只记键名
+  （partition-keys/matchedRows）。真阻断在认领链路：
+  maybeEmitIdentity 被直连 /api/profile 校验门控，401/403
+  就永不发 identityDetected。改抓到 allowed Cookie 且不在
+  登录路径即先发认领（空身份也翻已登录态、auto_alias
+  保留），profile 校验只做名字补全并可重发；校验请求改走
+  账号代理（http/socks）；bind 时即抓取认领，manager
+  关闭路径也发认领；日志加 allowed 数与 cookie 域名/
+  allowedHosts 对照（不记值）。
+- 2) 返回键：leading 2→0 且标题左对齐、内边距清零（系统
+  按钮原把标题居中在宽 frame 里，看起来没左移）。
+  标记 back-button-leftmost-v2。
+- 3) 上传：根因判断为暂存位置——选中文件原复制到主 App
+  tmp，沙盒 Helper 子进程读不到主容器，选中被静默丢弃
+  （能预览、加不上）。改暂存到 Helper 数据容器
+  Library/Caches/gecko-uploads（主 App no-sandbox 可写），
+  唯一名前缀+0644，payload 补 lastModified、name 用原名；
+  图库入口改无条件提供（不再按 accept 门控）。
+  标记 photo-library-picker always-offered /
+  staging helper-container。
+- 4) 下载：加 onLoadRequest 日志（scheme/host/ext/target，
+  不记完整 URL）定位下载点击走哪条路；已接受下载 90 秒
+  未完成弹超时提示；完成分享改主队列+顶层 presenter
+  呈现（原可能静默失败）。标记 download-handler
+  load-request/watchdog-timeout/share-presented。
+- 5) 弹窗/每号代理自查：权限/弹窗走顶层 presenter 不变；
+  代理 prefs 每 30 秒在 cookie 定时器里重申，防闲置断开
+  后页面仍按旧状态走。标记 per-account-proxy-prefs
+  reapply-timer。
+- CI 包校验新增标记 identity-claim-v2/
+  back-button-leftmost-v2/photo-library-picker
+  always-offered/staging helper-container/partition-keys/
+  download-handler load-request。
+- 待真机验证：三处账号名/状态/额度、返回贴最左、照片与
+  文件能选中添加、下载出分享面板或超时提示、闲置后代理
+  是否仍通；日志看 identity-check/identity-emitted、
+  partition-keys、staging、download-handler load-request。
+- #26（run 50834846378）构建失败：kCFNetworkProxiesHTTPS*
+  三常量 iOS unavailable，profileSession 改用字符串键
+  HTTPSEnable/HTTPSProxy/HTTPSPort 后重打 #27。
+
+## 2026-12-22 五项修复（#28 后，#29）
+- 实证：#28 返回靠左已修好；身份/额度仍不显示、照片文件选不上、
+  下载没反应、点返回卡几秒；新增：用应用内代理池后再开手机
+  系统代理软件打不开。中文/输入框/代理池测试/两号隔离/重启
+  保持不回退，代理保活保持。
+- 1) 身份/额度：emit 去重改为发送成功才记（原先发送被
+  sendEvent 守卫丢弃也记去重、永不重试），同身份每 30 秒
+  重发触发 Rust 额度探针；profile 代理请求失败自动直连重试；
+  Rust 认领允许关闭后到达（Muse view=0）、额度缺失时探针
+  不再只在 became_authenticated 时跑、返回关闭时 Muse 也
+  跑 refresh_lightweight_account_status。标记 identity-claim-v3。
+- 2) 上传：根因对照 Reynard FilePicker——引擎要
+  files=[路径字符串]，原先发 dict+file:// 被静默丢弃。改
+  路径数组，暂存主 tmp（Reynard 同款）+ Helper 容器镜像。
+  标记 upload-files-path-array。
+- 3) 下载：接受下载立即弹「开始下载」提示；blob/data 下载
+  原先静默无反应，改拦截并明确提示不支持；完成文件缺失
+  明确报错。标记 download-handler started-notice/blob-data。
+- 4) 返回卡：原先主线程同步全容器扫描抓 Cookie 两次。改
+  先关页面、后台异步抓取，返回时用上次定时抓取结果先认领；
+  Cookie 库路径缓存快路径免全扫描。标记 back-async-capture。
+- 5) 代理冲突：clearAccountProxy 原设 type 0 直连、覆盖手机
+  系统代理。改 type 5 走系统代理设置，两者共存；30 秒保活
+  重申只在有账号代理时跑，不再重申直连。标记
+  proxy-system-coexist。
+- 待真机验证：三处身份/额度、照片与文件选中添加、下载提示/
+  分享、返回不卡、系统代理软件开启时页面可开；日志看
+  identity-emitted sent=、profile-check、upload-files-path-array、
+  download-handler、proxy-system-coexist systemProxyOn。
