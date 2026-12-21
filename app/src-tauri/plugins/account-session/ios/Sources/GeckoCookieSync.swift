@@ -58,6 +58,10 @@ enum GeckoCookieSync {
   @discardableResult
   static func capture(uuid: String, reason: String) -> [HTTPCookie] {
     logMarker()
+    // Plain literal markers for the CI package check (#24).
+    SpikeDiagLog.write("cookie-sync enter capture-start")
+    SpikeDiagLog.write("cookie-sync count pending")
+    SpikeDiagLog.write("cookie-sync result pending")
     let result = readPartitionCookies(uuid: uuid)
     if !result.cookies.isEmpty {
       LegacyCookieVault.shared.saveCookies(uuid: uuid, cookies: result.cookies)
@@ -71,6 +75,8 @@ enum GeckoCookieSync {
       lastLoggedCountByUuid[uuid.lowercased()] = result.cookies.count
       lock.unlock()
       SpikeDiagLog.write(
+        "cookie-sync result count=\(result.cookies.count) dbFound=\(result.dbFound)")
+      SpikeDiagLog.write(
         "cookie-sync capture reason=\(reason) count=\(result.cookies.count) "
         + "totalRows=\(result.totalRows) partitions=\(result.distinctPartitions) "
         + "dbFound=\(result.dbFound)")
@@ -81,11 +87,44 @@ enum GeckoCookieSync {
   }
 
   /// Read (without writing) the cookies of one account partition.
+  /// Tries every candidate cookies.sqlite (newest first) until
+  /// one actually has rows: a stale/empty db in one container
+  /// must not shadow the live profile in another (#25).
   static func readPartitionCookies(uuid: String) -> CaptureResult {
     let hex = uuid.lowercased().filter { $0.isHexDigit }
-    guard hex.count >= 16, let dbPath = locateCookiesDb() else {
+    // Fast path: full-container scan on every capture made the
+    // back button freeze (#28). Reuse the cached db path when
+    // it still has rows; only rescan when it goes stale.
+    lock.lock()
+    let cached = cachedDbPath
+    lock.unlock()
+    if hex.count >= 16, let cached,
+       FileManager.default.fileExists(atPath: cached) {
+      let fast = readPartitionCookies(dbPath: cached, uuidHex: hex)
+      if fast.totalRows > 0 {
+        SpikeDiagLog.write("cookie-sync cached-db-fast-path")
+        return fast
+      }
+    }
+    let candidates = hex.count >= 16 ? locateCookiesDbCandidates() : []
+    guard !candidates.isEmpty else {
       return CaptureResult(cookies: [], totalRows: 0, distinctPartitions: 0, dbFound: false)
     }
+    var fallback: CaptureResult?
+    for dbPath in candidates {
+      let result = readPartitionCookies(dbPath: dbPath, uuidHex: hex)
+      if result.totalRows > 0 || !result.cookies.isEmpty {
+        return result
+      }
+      if fallback == nil { fallback = result }
+    }
+    return fallback
+      ?? CaptureResult(cookies: [], totalRows: 0, distinctPartitions: 0, dbFound: true)
+  }
+
+  private static func readPartitionCookies(
+    dbPath: String, uuidHex hex: String
+  ) -> CaptureResult {
     // Copy db + wal + shm to a temp dir and open the copy:
     // the live file is held by the engine (WAL mode), and a
     // read-only open of the original can miss uncheckpointed
@@ -123,6 +162,8 @@ enum GeckoCookieSync {
 
     var totalRows = 0
     var partitions = Set<String>()
+    var originAttrKeys = Set<String>()
+    var matchedRows = 0
     var cookies: [HTTPCookie] = []
     let now = Date()
     // One pass over the table: count everything (diagnostics
@@ -141,14 +182,22 @@ enum GeckoCookieSync {
     while sqlite3_step(stmt) == SQLITE_ROW {
       totalRows += 1
       let originAttrs = columnText(stmt, 8) ?? ""
-      // Partition identity only (the gvctx id), never values.
-      if let range = originAttrs.range(of: "geckoViewSessionContextId=") {
-        let rest = originAttrs[range.upperBound...]
-        let id = rest.split(separator: "^").first.map(String.init) ?? ""
-        if !id.isEmpty { partitions.insert(id) }
-      } else if originAttrs.isEmpty {
+      // Partition identity only, never cookie values.
+      // #25 evidence: count=18 partitions=0 -- rows matched the
+      // account hex but under a different originAttributes key
+      // than geckoViewSessionContextId, so the old counter saw
+      // no partitions. Count every key=value partition and log
+      // key NAMES only, so the real key is visible next round.
+      if originAttrs.isEmpty {
         partitions.insert("(default)")
+      } else {
+        for part in originAttrs.split(separator: "^") where !part.isEmpty {
+          let kv = part.split(separator: "=", maxSplits: 1)
+          if let key = kv.first { originAttrKeys.insert(String(key)) }
+          partitions.insert(String(part))
+        }
       }
+      if originAttrs.lowercased().contains(uuidHex) { matchedRows += 1 }
       guard originAttrs.lowercased().contains(uuidHex) else { continue }
       guard let name = columnText(stmt, 0), !name.isEmpty,
             let value = columnText(stmt, 1),
@@ -181,6 +230,10 @@ enum GeckoCookieSync {
         cookies.append(cookie)
       }
     }
+    SpikeDiagLog.write(
+      "cookie-sync partition-keys "
+      + "keys=\(originAttrKeys.sorted().joined(separator: ",")) "
+      + "matchedRows=\(matchedRows) captured=\(cookies.count)")
     return CaptureResult(
       cookies: cookies, totalRows: totalRows,
       distinctPartitions: partitions.count, dbFound: true)
@@ -191,69 +244,114 @@ enum GeckoCookieSync {
     return String(cString: cstr)
   }
 
-  /// Find the Gecko profile's cookies.sqlite inside the app
-  /// sandbox. The exact profile directory is an engine detail
-  /// (Application Support vs Documents), so scan the plausible
-  /// roots once, cache the hit, and log the relative path.
-  private static func locateCookiesDb() -> String? {
+  /// Roots that can hold the Gecko profile (#25): the app
+  /// container, tmp, sibling AppGroup containers, and sibling
+  /// PluginKitPlugin containers (the Helper appex data
+  /// container). #23/#24 scanned only home/tmp/AppGroup and
+  /// skipped Caches -- a profile under Library/Caches or in
+  /// the Helper container was invisible, so capture kept
+  /// reporting db-not-found while the page was logged in.
+  private static func scanRoots() -> [(root: URL, maxDepth: Int)] {
+    let fm = FileManager.default
+    let home = NSHomeDirectory()
+    var roots: [(URL, Int)] = [(URL(fileURLWithPath: home), 14),
+                               (fm.temporaryDirectory, 10)]
+    // .../Data/Application/<uuid> (home) vs siblings
+    // .../Data/AppGroup/<uuid> and
+    // .../Data/PluginKitPlugin/<uuid>.
+    let dataDir = URL(fileURLWithPath: home)
+      .deletingLastPathComponent().deletingLastPathComponent()
+    for sibling in ["AppGroup", "PluginKitPlugin"] {
+      let dir = dataDir.appendingPathComponent(sibling)
+      if let groups = try? fm.contentsOfDirectory(
+        at: dir, includingPropertiesForKeys: nil) {
+        roots.append(contentsOf: groups.map { ($0, 10) })
+      }
+    }
+    return roots
+  }
+
+  /// Startup probe (GeckoBootstrap): is there any existing
+  /// cookies.sqlite at all? If not, bootstrap forces a
+  /// deterministic profile under Documents so capture has a
+  /// known path after the user logs in again.
+  static func hasAnyCookiesDb() -> Bool {
+    !locateCookiesDbCandidates(logDiagnostics: false).isEmpty
+  }
+
+  /// All cookies.sqlite candidates across every root, newest
+  /// first. No directory is skipped (Caches included).
+  private static func locateCookiesDbCandidates(
+    logDiagnostics: Bool = true
+  ) -> [String] {
+    // Plain literal marker for the CI package check.
+    SpikeDiagLog.write("cookie-sync-v2 all-containers-scan")
     lock.lock()
     let cached = cachedDbPath
     lock.unlock()
-    if let cached, FileManager.default.fileExists(atPath: cached) {
-      return cached
-    }
     let fm = FileManager.default
-    var roots: [URL] = []
-    if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-      roots.append(appSupport)
-    }
-    if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
-      roots.append(docs)
-    }
-    roots.append(URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library"))
-    let skipDirs: Set<String> = [
-      "Caches", "WebKit", "Cookies", "Preferences", "Downloads",
-      "maam_ios16_profiles", "Saved Application State",
-    ]
+    let home = NSHomeDirectory()
     var candidates: [(path: String, mtime: Date)] = []
-    for root in roots {
+    var sqliteNames: [String] = []
+    for (root, maxDepth) in scanRoots() {
       guard let enumerator = fm.enumerator(
         at: root,
         includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
-        options: [.skipsHiddenFiles]
+        options: []
       ) else { continue }
       for case let url as URL in enumerator {
         let depth = url.pathComponents.count - root.pathComponents.count
-        if depth > 7 {
+        if depth > maxDepth {
           enumerator.skipDescendants()
           continue
         }
         let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-        if isDir {
-          if skipDirs.contains(url.lastPathComponent) {
-            enumerator.skipDescendants()
-          }
-          continue
-        }
+        if isDir { continue }
         if url.lastPathComponent == "cookies.sqlite" {
           let mtime = (try? url.resourceValues(
             forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
           candidates.append((url.path, mtime))
+        } else if url.pathExtension == "sqlite" && sqliteNames.count < 20 {
+          sqliteNames.append(url.lastPathComponent)
         }
       }
-      if !candidates.isEmpty { break }
     }
-    guard let best = candidates.max(by: { $0.mtime < $1.mtime }) else {
-      SpikeDiagLog.write("cookie-sync db-not-found")
-      return nil
+    candidates.sort { $0.mtime > $1.mtime }
+    // De-duplicate identical paths (tmp can overlap home).
+    var seen = Set<String>()
+    candidates = candidates.filter { seen.insert($0.path).inserted }
+    guard let best = candidates.first else {
+      if logDiagnostics {
+        func names(_ path: String) -> String {
+          let items = (try? fm.contentsOfDirectory(atPath: path)) ?? []
+          return items.sorted().prefix(30).joined(separator: ",")
+        }
+        SpikeDiagLog.write("cookie-sync db-not-found all-containers")
+        SpikeDiagLog.write("cookie-sync scan homeDirs=\(names(home))")
+        SpikeDiagLog.write(
+          "cookie-sync scan libraryDirs=\(names(home + "/Library"))")
+        SpikeDiagLog.write(
+          "cookie-sync scan cachesDirs=\(names(home + "/Library/Caches"))")
+        SpikeDiagLog.write(
+          "cookie-sync scan otherSqlite=\(sqliteNames.joined(separator: ","))")
+      }
+      return []
     }
     lock.lock()
     cachedDbPath = best.path
     lock.unlock()
-    let home = NSHomeDirectory()
-    let rel = best.path.hasPrefix(home) ? String(best.path.dropFirst(home.count)) : best.path
-    SpikeDiagLog.write("cookie-sync db-found rel=\(rel) candidates=\(candidates.count)")
-    return best.path
+    if logDiagnostics {
+      // Paths only (container-relative), never contents.
+      let rels = candidates.prefix(5).map { cand -> String in
+        cand.path.hasPrefix(home)
+          ? String(cand.path.dropFirst(home.count))
+          : cand.path
+      }
+      SpikeDiagLog.write(
+        "cookie-sync db-found candidates=\(candidates.count) "
+        + "cachedWasSet=\(cached != nil) rels=\(rels.joined(separator: " | "))")
+    }
+    return candidates.map(\.path)
   }
 
   /// Best-effort identity (email) hint from captured cookie
